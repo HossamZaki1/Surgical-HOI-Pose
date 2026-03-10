@@ -59,7 +59,7 @@ from hand_object_utils import (
     HAND_CLASS_IDS, OBJECT_MESH_MAPPING, CONTACT_TARGET_INDICES,
     project_points, optimize_hand_translation, save_mesh_obj,
     detect_objects_with_yolo, load_obj, find_delimiter,
-    run_haco_on_hands, detect_hands_with_hamer,
+    run_haco_on_hands, detect_hands_with_hamer, run_hamer_on_bbox,
     segment_object_with_sam3, fit_object_mesh,
     run_refinement_optimizer, apply_object_transform,
     visualize_object_on_image, visualize_and_save_points,
@@ -81,8 +81,13 @@ def main():
                         help="Path to YOLO object detection model (for automatic object detection)")
     
     # Hand detection
-    parser.add_argument("--yolo-model", type=str, required=True,
-                        help="Path to YOLO hand detection model")
+    parser.add_argument("--hand-bbox", type=float, nargs=4, default=None,
+                        metavar=("X1", "Y1", "X2", "Y2"),
+                        help="Manual hand bounding box; when provided, YOLO hand detection is skipped")
+    parser.add_argument("--hand-is-left", action="store_true", default=False,
+                        help="Mark the manually specified hand as left (default: right)")
+    parser.add_argument("--yolo-model", type=str, default=None,
+                        help="Path to YOLO hand detection model (required when --hand-bbox is not given)")
     parser.add_argument("--hamer-checkpoint", type=str, default=DEFAULT_CHECKPOINT,
                         help="Path to HaMeR checkpoint")
     parser.add_argument("--haco-checkpoint", type=str, default="",
@@ -258,15 +263,28 @@ def main():
 
     valid_contact_vertices = []
 
-    yolo_model = YOLO(args.yolo_model)
-    print(f"Loaded YOLO model: {args.yolo_model}")
+    if args.hand_bbox is not None:
+        print("Manual hand bbox provided — skipping YOLO hand detection.")
+        hand_results = run_hamer_on_bbox(
+            args.image,
+            args.hand_bbox,
+            is_right=not args.hand_is_left,
+            hamer_model=hamer_model,
+            model_cfg=model_cfg,
+            device=device,
+        )
+    else:
+        if args.yolo_model is None:
+            print("ERROR: --yolo-model is required when --hand-bbox is not provided.")
+            return
+        yolo_model = YOLO(args.yolo_model)
+        print(f"Loaded YOLO model: {args.yolo_model}")
 
-    cpm = None
-    if args.use_vitpose:
-        cpm = ViTPoseModel(device)
-        print("Loaded ViTPose model")
-    # Detect hands
-    if (True):
+        cpm = None
+        if args.use_vitpose:
+            cpm = ViTPoseModel(device)
+            print("Loaded ViTPose model")
+
         hand_results = detect_hands_with_hamer(
             args.image,
             yolo_model,
@@ -277,19 +295,19 @@ def main():
             conf=args.conf,
             own_hands_only=args.own_hands_only,
         )
-        
-        if args.haco_checkpoint:
-            print("Running HACO contact estimation...")
-            hand_results = run_haco_on_hands(args.image, hand_results, args.haco_checkpoint, device)
-        else:
-            print("HACO checkpoint not provided. Skipping contact point estimation.")
-            for hand in hand_results:
-                hand['contact_mask'] = np.zeros(778, dtype=bool)
-                
-        print(f"Detected {len(hand_results)} hands")
-        for i, hand in enumerate(hand_results):
-            print(f"  Hand {i}: {'Right' if hand['is_right'] else 'Left'} "
-                f"({hand['hand_type']})")
+
+    if args.haco_checkpoint:
+        print("Running HACO contact estimation...")
+        hand_results = run_haco_on_hands(args.image, hand_results, args.haco_checkpoint, device)
+    else:
+        print("HACO checkpoint not provided. Skipping contact point estimation.")
+        for hand in hand_results:
+            hand['contact_mask'] = np.zeros(778, dtype=bool)
+
+    print(f"Detected {len(hand_results)} hands")
+    for i, hand in enumerate(hand_results):
+        print(f"  Hand {i}: {'Right' if hand['is_right'] else 'Left'} "
+              f"({hand['hand_type']})")
     
     img = Image.open(args.image)
     image_size = (img.height, img.width)

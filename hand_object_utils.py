@@ -264,6 +264,81 @@ def detect_objects_with_yolo(
     return detections
 
 
+def run_hamer_on_bbox(
+    image_path: str,
+    bbox_xyxy: List[float],
+    is_right: bool,
+    hamer_model,
+    model_cfg,
+    device: torch.device,
+    hand_type: str = 'own',
+    rescale_factor: float = 2.0,
+) -> List[Dict]:
+    """
+    Run HaMeR on a single hand given a manually provided bounding box.
+
+    ``bbox_xyxy`` is [x1, y1, x2, y2] in pixel coordinates.
+    Returns a one-element list in the same format as detect_hands_with_hamer.
+    """
+    img_cv2 = cv2.imread(str(image_path))
+    if img_cv2 is None:
+        raise ValueError(f"Failed to load image: {image_path}")
+
+    boxes_np = np.array([bbox_xyxy], dtype=np.float32)
+    right_np  = np.array([1 if is_right else 0], dtype=np.int32)
+
+    dataset    = ViTDetDataset(model_cfg, img_cv2, boxes_np, right_np, rescale_factor=rescale_factor)
+    dataloader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
+
+    hand_results = []
+    for batch in dataloader:
+        batch = recursive_to(batch, device)
+        with torch.no_grad():
+            out = hamer_model(batch)
+
+        n = 0
+        mano_params = {
+            key: out['pred_mano_params'][key][n].detach().cpu().numpy()
+            for key in out['pred_mano_params']
+        }
+
+        multiplier = (2 * batch['right'][n] - 1)
+        pred_cam   = out['pred_cam'][n].detach().cpu().numpy()
+        pred_cam[1] = multiplier * pred_cam[1]
+
+        box_center = batch["box_center"][n].float().cpu().numpy()
+        box_size   = batch["box_size"][n].float().cpu().numpy()
+        img_size   = batch["img_size"][n].float().cpu().numpy()
+
+        scaled_focal_length = (
+            model_cfg.EXTRA.FOCAL_LENGTH / model_cfg.MODEL.IMAGE_SIZE * img_size.max()
+        )
+
+        pred_cam_t_full = hamer_cam_crop_to_full(
+            torch.tensor(pred_cam).unsqueeze(0),
+            torch.tensor(box_center).unsqueeze(0),
+            torch.tensor(box_size).unsqueeze(0),
+            torch.tensor(img_size).unsqueeze(0),
+            scaled_focal_length,
+        ).detach().cpu().numpy()[0]
+
+        hand_results.append({
+            'is_right':            bool(batch['right'][n].cpu().numpy()),
+            'hand_type':           hand_type,
+            'keypoints_2d':        out['pred_keypoints_2d'][n].detach().cpu().numpy(),
+            'keypoints_3d':        out['pred_keypoints_3d'][n].detach().cpu().numpy(),
+            'vertices':            out['pred_vertices'][n].detach().cpu().numpy(),
+            'camera_translation':  pred_cam_t_full,
+            'camera_params':       pred_cam,
+            'mano_params':         mano_params,
+            'bbox':                np.concatenate([box_center, [box_size]]),
+            'yolo_bbox':           bbox_xyxy,
+            'scaled_focal_length': scaled_focal_length,
+        })
+
+    return hand_results
+
+
 def detect_hands_with_hamer(
     image_path: str,
     yolo_model: YOLO,
