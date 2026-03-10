@@ -57,7 +57,7 @@ from pytorch3d_renderer import MeshPyTorch3DRenderer, project_3D_points
 
 from hand_object_utils import (
     HAND_CLASS_IDS, OBJECT_MESH_MAPPING, CONTACT_TARGET_INDICES,
-    project_points, optimize_hand_translation, save_mesh_obj,
+    project_points, compute_palmar_mask, optimize_hand_translation, save_mesh_obj,
     detect_objects_with_yolo, load_obj, find_delimiter,
     run_haco_on_hands, detect_hands_with_hamer, run_hamer_on_bbox,
     segment_object_with_sam3, fit_object_mesh,
@@ -101,7 +101,7 @@ def main():
     
     # Object fitting
     parser.add_argument("--object", type=str, default=None,
-                        choices=["Forceps", "Tweezers"],
+                        choices=["Forceps", "Tweezers", "TweezersDeBakey"],
                         help="Object class: determines mesh path and articulation axis automatically")
     parser.add_argument("--object-mesh", type=str, default=None,
                         help="Path to object mesh OBJ file (overrides --object; optional if using object detection)")
@@ -116,6 +116,8 @@ def main():
     parser.add_argument("--no-search-trans", action="store_true", default=False)
     parser.add_argument("--step-rot", type=int, default=90, choices=[45, 90, 180],
                         help="Rotation grid-search step size in degrees (45, 90, or 180)")
+    parser.add_argument("--palmar-contact-only", action="store_true", default=False,
+                        help="Discard dorsal HACO contact points; keep only palmar-side vertices")
     parser.add_argument("--use-contact-for-fitting", action="store_true", default=True,
                         help="Pass hand contact points to fit_object_mesh (STEP 2); "
                              "they are always used in run_refinement_optimizer (STEP 3)")
@@ -145,8 +147,9 @@ def main():
     # ------------------------------------------------------------------
     _script_dir_early = Path(__file__).resolve().parent
     _OBJECT_CONFIG = {
-        "Forceps":  {"mesh": str(_script_dir_early / "objects" / "KlemmeOverholt.obj"),  "axis": [0.0, -1.0,  0.0]},
-        "Tweezers": {"mesh": str(_script_dir_early / "objects" / "PinzetteMittelbreit_Split.obj"), "axis": [-1.0,  0.0,  0.0]},
+        "Forceps":        {"mesh": str(_script_dir_early / "objects" / "KlemmeOverholt.obj"),         "axis": [0.0, -1.0, 0.0]},
+        "Tweezers":       {"mesh": str(_script_dir_early / "objects" / "PinzetteMittelbreit_Split.obj"), "axis": [-1.0, 0.0, 0.0]},
+        "TweezersDeBakey":{"mesh": str(_script_dir_early / "objects" / "PinzetteDeBakey_Split.obj"),  "axis": [-1.0, 0.0, 0.0]},
     }
 
     if args.object is not None:
@@ -409,6 +412,13 @@ def main():
                 
                 contact_mask_t = torch.tensor(hand['contact_mask'], device=device)
                 valid_contact_mask = contact_mask_t & inside_box_mask
+
+                if args.palmar_contact_only:
+                    palmar_mask = compute_palmar_mask(opt_verts, mano_faces, opt_joints)
+                    n_before = valid_contact_mask.sum().item()
+                    valid_contact_mask = valid_contact_mask & palmar_mask
+                    print(f"  Palmar filter: {n_before} → {valid_contact_mask.sum().item()} contact vertices")
+
                 hand['valid_contact_mask'] = valid_contact_mask.cpu().numpy()
 
                 valid_contact_points = verts_3d_projected_opt[valid_contact_mask]
@@ -607,7 +617,7 @@ def main():
                 device,
                 num_iters=args.num_iters,
                 init_rot=args.init_rot,
-                search_rot=True,
+                search_rot=args.init_rot is None,
                 search_trans=True,
                 hand_contact_points_3d=hand_contact_points_3d_full if args.use_contact_for_fitting else None,
                 w_contact=10.0,
@@ -703,7 +713,7 @@ def main():
                 image_size=image_size,
                 axis=axis,
                 delimiter=delimiter,
-                num_iters=300,
+                num_iters=args.num_iters,
                 lr=1e-3,
                 rot_6d=object_rot_6d,
                 trans=t_init,

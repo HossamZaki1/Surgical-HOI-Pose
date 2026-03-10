@@ -55,9 +55,10 @@ OBJECT_MESH_MAPPING = {
 
 # Per-object vertex indices used as contact targets in the contact loss.
 CONTACT_TARGET_INDICES = {
-    "Forceps":  [6822, 1948, 10206, 2620, 7714, 3035],
-    "Tweezers": [1318, 20199, 35335, 18796],
-    "default":  [6822, 1948, 10206, 2620, 7714, 3035],
+    "Forceps":         [6822, 1948, 10206, 2620, 7714, 3035],
+    "Tweezers":        [1318, 20199, 35335, 18796],
+    "TweezersDeBakey": [45359, 45495, 7821, 537, 10147, 10090],
+    "default":         [6822, 1948, 10206, 2620, 7714, 3035],
 }
 
 
@@ -78,6 +79,49 @@ def calculate_iou(box1, box2) -> float:
     area2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
     union = area1 + area2 - inter
     return inter / union if union > 0 else 0.0
+
+
+def compute_palmar_mask(
+    verts: torch.Tensor,
+    faces,
+    joints: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Return a boolean mask (V,) that is True for vertices on the palmar side.
+
+    Strategy:
+      1. Compute a palm normal from MANO joints:
+             n = cross(index_MCP − wrist, pinky_MCP − wrist)
+         MANO joint indices: 0 = wrist, 1 = index MCP, 13 = pinky MCP.
+         Left hands must already be X-flipped before calling this function
+         (the pipeline does this earlier, so the same formula works for both sides).
+      2. Accumulate face normals into per-vertex normals.
+      3. A vertex is palmar when dot(vertex_normal, palm_normal) > 0.
+    """
+    device = verts.device
+    faces_t = torch.as_tensor(faces, dtype=torch.long, device=device)
+
+    # --- per-vertex normals ---
+    v0 = verts[faces_t[:, 0]]
+    v1 = verts[faces_t[:, 1]]
+    v2 = verts[faces_t[:, 2]]
+    face_normals = torch.cross(v1 - v0, v2 - v0, dim=1)   # (F, 3)
+
+    vnormals = torch.zeros_like(verts)
+    vnormals.scatter_add_(0, faces_t[:, 0:1].expand_as(face_normals), face_normals)
+    vnormals.scatter_add_(0, faces_t[:, 1:2].expand_as(face_normals), face_normals)
+    vnormals.scatter_add_(0, faces_t[:, 2:3].expand_as(face_normals), face_normals)
+    vnormals = vnormals / vnormals.norm(dim=1, keepdim=True).clamp(min=1e-8)
+
+    # --- palm normal from joints ---
+    palm_normal = torch.cross(
+        joints[1]  - joints[0],   # wrist → index MCP
+        joints[13] - joints[0],   # wrist → pinky MCP
+        dim=0,
+    )
+    palm_normal = palm_normal / palm_normal.norm().clamp(min=1e-8)
+
+    return (vnormals @ palm_normal) > 0
 
 
 def project_points(
@@ -686,7 +730,7 @@ def fit_object_mesh(
         device=device, verts=verts, faces=faces, mask=mask,
         focal_length=focal_length, image_size=image_size,
         axis=axis, delimiter=delimiter,
-        num_iters=400, lr=1e-2, max_arti_deg=90.0,
+        num_iters=num_iters, lr=1e-2, max_arti_deg=90.0,
         lr_rot=1e-1, lr_trans=2e-3, lr_arti=1e-2,
         init_rot_6d=init_rot_6d,
         hand_contact_points_3d=hand_contact_points_3d,
