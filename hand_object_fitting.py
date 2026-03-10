@@ -20,9 +20,28 @@ if 'PYRENDER_EGL_DEVICE_ID' not in os.environ:
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
+# Force fully deterministic behaviour across all runs.
+# CUDA floating-point reductions are non-deterministic by default; over 400
+# gradient steps the accumulated differences can push optimisation into a
+# completely different local minimum, producing large loss/rotation variance.
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"   # required by torch deterministic mode
+
 import argparse
+import random
 import numpy as np
 import torch
+
+_SEED = 42
+random.seed(_SEED)
+np.random.seed(_SEED)
+torch.manual_seed(_SEED)
+torch.cuda.manual_seed_all(_SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+# Raises an error if a non-deterministic CUDA kernel is called.
+# Set warn_only=True to log warnings instead of crashing, in case
+# any upstream library (PyTorch3D, HaMeR, …) uses such a kernel.
+torch.use_deterministic_algorithms(True, warn_only=True)
 import cv2
 from pathlib import Path
 from PIL import Image
@@ -37,7 +56,7 @@ from vitpose_model import ViTPoseModel
 from pytorch3d_renderer import MeshPyTorch3DRenderer, project_3D_points
 
 from hand_object_utils import (
-    HAND_CLASS_IDS, OBJECT_MESH_MAPPING,
+    HAND_CLASS_IDS, OBJECT_MESH_MAPPING, CONTACT_TARGET_INDICES,
     project_points, optimize_hand_translation, save_mesh_obj,
     detect_objects_with_yolo, load_obj, find_delimiter,
     run_haco_on_hands, detect_hands_with_hamer,
@@ -54,7 +73,7 @@ def main():
     
     # Input/Output
     parser.add_argument("--image", type=str, required=True, help="Input image path")
-    parser.add_argument("--output", type=str, default="hand_object_result.png",
+    parser.add_argument("--output", type=str, default="outputs/hand_object_result.png",
                         help="Output visualization path")
     
     # Object detection
@@ -76,17 +95,25 @@ def main():
     parser.add_argument("--own-hands-only", action="store_true", default=False)
     
     # Object fitting
+    parser.add_argument("--object", type=str, default=None,
+                        choices=["Forceps", "Tweezers"],
+                        help="Object class: determines mesh path and articulation axis automatically")
     parser.add_argument("--object-mesh", type=str, default=None,
-                        help="Path to object mesh OBJ file (optional if using object detection)")
+                        help="Path to object mesh OBJ file (overrides --object; optional if using object detection)")
     parser.add_argument("--object-bbox", type=float, nargs=4, default=None,
                         metavar=("X1", "Y1", "X2", "Y2"),
                         help="Object bounding box for SAM3 segmentation (optional if using object detection)")
-    parser.add_argument("--axis", type=float, nargs=3, default=[0.0, -1.0, 0.0],
-                        help="Articulation axis")
+    parser.add_argument("--axis", type=float, nargs=3, default=None,
+                        help="Articulation axis (overrides the axis inferred from --object)")
     parser.add_argument("--init-rot", type=float, nargs=3, default=None,
                         help="Initial rotation (Euler angles in degrees)")
     parser.add_argument("--no-search-rot", action="store_true", default=False)
     parser.add_argument("--no-search-trans", action="store_true", default=False)
+    parser.add_argument("--step-rot", type=int, default=90, choices=[45, 90, 180],
+                        help="Rotation grid-search step size in degrees (45, 90, or 180)")
+    parser.add_argument("--use-contact-for-fitting", action="store_true", default=True,
+                        help="Pass hand contact points to fit_object_mesh (STEP 2); "
+                             "they are always used in run_refinement_optimizer (STEP 3)")
     
     # Camera
     parser.add_argument("--focal-length", type=float, default=1430.0,
@@ -100,14 +127,65 @@ def main():
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     
-    parser.add_argument("--out-visualization", type=str, default="fit_result.png",
+    parser.add_argument("--out-visualization", type=str, default="outputs/fit_result.png",
                     help="Output visualization comparing mask and fitted mesh")
 
     parser.add_argument("--denoise", action="store_true", default=True,
                         help="Apply denoising to the input image")
 
     args = parser.parse_args()
-    
+
+    # ------------------------------------------------------------------
+    # Resolve object mesh path and articulation axis from --object
+    # ------------------------------------------------------------------
+    _script_dir_early = Path(__file__).resolve().parent
+    _OBJECT_CONFIG = {
+        "Forceps":  {"mesh": str(_script_dir_early / "objects" / "KlemmeOverholt.obj"),  "axis": [0.0, -1.0,  0.0]},
+        "Tweezers": {"mesh": str(_script_dir_early / "objects" / "PinzetteMittelbreit_Split.obj"), "axis": [-1.0,  0.0,  0.0]},
+    }
+
+    if args.object is not None:
+        cfg = _OBJECT_CONFIG[args.object]
+        if args.object_mesh is None:
+            args.object_mesh = cfg["mesh"]
+        if args.axis is None:
+            args.axis = cfg["axis"]
+        print(f"Object '{args.object}': mesh={args.object_mesh}, axis={args.axis}")
+
+    if args.axis is None:
+        args.axis = [0.0, -1.0, 0.0]
+
+    # Pick contact-target vertex indices for the chosen object class
+    _contact_indices = CONTACT_TARGET_INDICES.get(
+        args.object, CONTACT_TARGET_INDICES["default"]
+    )
+
+    # Ensure all outputs go into the outputs/ folder next to this script
+    _script_dir = Path(__file__).resolve().parent
+    outputs_dir = _script_dir / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create timestamped log file in outputs/logs/
+    import datetime
+    logs_dir = outputs_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    _timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    _log_path = logs_dir / f"fit_object_mesh_{_timestamp}.log"
+    _log_file = open(_log_path, "w")
+    _log_file.write(f"# hand_object_fitting.py run at {_timestamp}\n")
+    _log_file.write(f"# image: {args.image}\n")
+    _log_file.write("#\n")
+    _log_file.write("# Columns: run, rot_init, iter, loss, loss_tgt, loss_iou, loss_contact, rot_aa_deg (x,y,z), trans (x,y,z), arti_deg\n")
+    _log_file.write("#\n")
+    _log_file.flush()
+    print(f"Logging fit_object_mesh progress to: {_log_path}")
+
+    # Redirect default-relative output paths into outputs_dir
+    if not Path(args.output).is_absolute():
+        args.output = str(outputs_dir / Path(args.output).name)
+    if not Path(args.out_visualization).is_absolute():
+        args.out_visualization = str(outputs_dir / Path(args.out_visualization).name)
+
     device = torch.device(args.device)
     
     # =========================================================================
@@ -215,6 +293,148 @@ def main():
     
     img = Image.open(args.image)
     image_size = (img.height, img.width)
+
+    # =========================================================================
+    # STEP 1.5: Optimize Hand Translation and Save Meshes
+    # =========================================================================
+    if len(hand_results) > 0:
+        print("\n" + "=" * 70)
+        print("STEP 1.5: Optimize Hand Translation and Save Meshes")
+        print("=" * 70)
+
+        img_bgr = cv2.imread(str(args.image))
+        if img_bgr is None:
+            raise RuntimeError(f"Failed to read image for visualization: {args.image}")
+        vis_all = img_bgr.copy()
+        out_dir = Path(args.output).parent
+        
+        for i, hand in enumerate(hand_results):
+            verts = torch.tensor(hand['vertices'], device=device)
+            joints_3d = torch.tensor(hand['keypoints_3d'], device=device)
+            cam_t = torch.tensor(hand['camera_translation'], device=device)
+            scaled_focal_length = float(hand.get('scaled_focal_length'))
+            renderer = MeshPyTorch3DRenderer(model_cfg, mano_faces, device, render_res=(image_size[1], image_size[0]), focal_length=scaled_focal_length)
+            if not hand['is_right']:
+                verts[:, 0] *= -1.0
+                joints_3d[:, 0] *= -1.0
+
+            joints_3d_copy_cam_t = joints_3d.clone()
+            joints_3d_copy_cam_t += cam_t
+            joints_3d_copy_cam_t[:, :2] *= -1.0
+            joints_3d_projected = project_3D_points(
+                renderer.cam_int,
+                joints_3d_copy_cam_t.detach().cpu().reshape(1, -1, 3).numpy(),
+            )
+            # Apply initial translation
+            verts_3d = verts + cam_t
+            verts_3d[:, :2] *= -1.0
+            joints_2d = torch.tensor(hand['keypoints_2d'], device=device)
+            out_path_vis_proj_verts = out_dir / f"hand_{i}_object_proj_verts.png"
+            opt_joints, opt_verts = optimize_hand_translation(
+                joints_3d_copy_cam_t,
+                verts_3d,
+                torch.tensor(joints_3d_projected, device=device),
+                args.focal_length,
+                image_size,
+            )
+            if i == 1:
+                print(f"####opt_joints_palm_0: {opt_joints[0]}")
+                print(f"####opt_joints_finger_20: {opt_joints[20]}")
+
+            # Save pre-optimisation projected joints
+            visualize_and_save_points(
+                img_bgr, joints_3d_projected[0], i, bool(hand.get("is_right", True)),
+                out_dir / f"hand_{i}_joints3d_projected.png",
+                vis_all=vis_all,
+            )
+
+            projected_joints = project_points(
+                opt_joints,
+                args.focal_length,
+                torch.tensor([image_size[1]/2, image_size[0]/2], device=device),
+            )
+            # Save post-optimisation projected joints
+            visualize_and_save_points(
+                img_bgr,
+                projected_joints.detach().cpu().numpy() if isinstance(projected_joints, torch.Tensor) else projected_joints,
+                i, bool(hand.get("is_right", True)),
+                out_dir / f"hand_{i}_joints3d_projected_optimized.png",
+                vis_all=vis_all,
+            )
+
+            # Filter HACO contact points using the corrected hand translation
+            if 'contact_mask' in hand and hand['contact_mask'].any():
+                # Extract valid contact points matching object BBox (after hand optimization)
+                obj_x1, obj_y1, obj_x2, obj_y2 = args.object_bbox
+                
+                verts_3d_cv_opt = opt_verts.clone()
+                # opt_verts is natively generated using the PyTorch3D framework coordinate systems during hand optimizing. 
+                # Reverse the coordinate spaces locally here before computing the visual intersection 
+                #verts_3d_cv_opt[:, :2] *= -1.0
+                
+                verts_3d_projected_opt = project_points(
+                    verts_3d_cv_opt,
+                    args.focal_length,
+                    torch.tensor([image_size[1]/2, image_size[0]/2], device=device)
+                )
+                visualize_and_save_points(
+                    img_bgr, verts_3d_projected_opt.detach().cpu().numpy(), i, bool(hand.get("is_right", True)),
+                    out_dir / f"hand_{i}_verts_3d_projected_opt.png",
+                    vis_all=vis_all,
+                )
+                inside_box_mask = (
+                    (verts_3d_projected_opt[:, 0] >= obj_x1) &
+                    (verts_3d_projected_opt[:, 0] <= obj_x2) &
+                    (verts_3d_projected_opt[:, 1] >= obj_y1) &
+                    (verts_3d_projected_opt[:, 1] <= obj_y2)
+                )
+                
+                contact_mask_t = torch.tensor(hand['contact_mask'], device=device)
+                valid_contact_mask = contact_mask_t & inside_box_mask
+                hand['valid_contact_mask'] = valid_contact_mask.cpu().numpy()
+
+                valid_contact_points = verts_3d_projected_opt[valid_contact_mask]
+                if i == 0:
+                    print(f"i: {i}, valid_contact_points: {valid_contact_points}")
+                    # Save valid points for the object refinement optimizer (STEP 3)
+                    # It expects the PyTorch3D format, so we use original opt_verts
+                    valid_contact_vertices.append(opt_verts[valid_contact_mask])
+
+                contact_pts = (
+                    valid_contact_points.detach().cpu().numpy()
+                    if isinstance(valid_contact_points, torch.Tensor)
+                    else valid_contact_points
+                )
+                visualize_and_save_points(
+                    img_bgr, contact_pts, i, bool(hand.get("is_right", True)),
+                    out_dir / f"hand_{i}_contact_points_projected_optimized.png",
+                )
+            else:   
+                print(f"#########no contact points for hand {i}")
+                print(f"#########contact_mask: {hand['contact_mask']}")
+
+            new_cam_t = (opt_verts - verts).mean(dim=0)
+            v0_z = opt_verts[0, 2].clone()
+            opt_verts[:, 2] += (-2.0 * v0_z)
+            
+            # Update hand_results
+            hand['camera_translation'] = new_cam_t.cpu().numpy()
+                        
+            # Save OBJ (opt_verts is already in world space)
+            out_path_obj = Path(args.output).parent / f"hand_{i}_optimized.obj"
+            save_mesh_obj(str(out_path_obj), opt_verts.cpu().numpy(), mano_faces)
+
+        out_path_vis_all = out_dir / "hands_joints3d_projected_all.png"
+        cv2.imwrite(str(out_path_vis_all), vis_all)
+
+    hand_contact_points_3d_full = (
+        torch.cat(valid_contact_vertices, dim=0)
+        if valid_contact_vertices else None
+    )
+
+    # =========================================================================
+    # STEP 2: Object Segmentation and Mesh Fitting
+    # =========================================================================
     
     # List to store results for all objects
     object_results = []
@@ -355,7 +575,9 @@ def main():
             # Fit mesh
             axis = torch.tensor(args.axis, dtype=torch.float32).float().view(1, 3).to(device)
             #axis = axis / axis.norm()
-            #########################################FIX HERE, AXIS SHOULD BE LIKE FIT MESH CHAMFER 
+            #########################################FIX HERE, AXIS SHOULD BE LIKE FIT MESH CHAMFER
+            _log_file.write(f"\n## STEP 2 — Object {obj_idx}: {obj_det['class_name']}  mesh={obj_det['mesh_path']}\n")
+            _log_file.flush()
             object_rotation, object_translation, object_articulation, fitted_silhouette, object_rot_6d = fit_object_mesh(
                 object_verts,
                 object_faces,
@@ -369,6 +591,11 @@ def main():
                 init_rot=args.init_rot,
                 search_rot=True,
                 search_trans=True,
+                hand_contact_points_3d=hand_contact_points_3d_full if args.use_contact_for_fitting else None,
+                w_contact=10.0,
+                step_rot=args.step_rot,
+                contact_target_indices=_contact_indices,
+                log_file=_log_file,
             )
 
             # Create visualization
@@ -409,9 +636,7 @@ def main():
                 ax.set_title('Overlay: Image + Target (Red) + Fitted (Green)')
                 ax.axis('off')
 
-                # Force save to sam3 folder
-                script_dir = Path(__file__).resolve().parent
-                overlay_crop_path = script_dir / f"{stem}_{obj_idx}_overlay_crop.png"
+                overlay_crop_path = outputs_dir / f"{stem}_{obj_idx}_overlay_crop.png"
                 
                 plt.savefig(overlay_crop_path, dpi=150, bbox_inches='tight')
                 print(f"Saved crop overlay to: {overlay_crop_path}")
@@ -465,8 +690,9 @@ def main():
                 rot_6d=object_rot_6d,
                 trans=t_init,
                 arti=object_articulation,
-                hand_contact_points_3d=None,
-                w_contact=2.0,
+                hand_contact_points_3d=hand_contact_points_3d_full,
+                w_contact=10.0,
+                contact_target_indices=_contact_indices,
             )
             print(f"Refinement Complete! Final Loss: {loss_refine:.6f}")
 
@@ -484,8 +710,7 @@ def main():
 
             try:
                 print("Generating post-refinement overlay...")
-                script_dir = Path(__file__).resolve().parent
-                out_vis_overlay_path = script_dir / f"{Path(args.out_visualization).stem}_overlay_refine_obj{obj_idx}.png"
+                out_vis_overlay_path = outputs_dir / f"{Path(args.out_visualization).stem}_overlay_refine_obj{obj_idx}.png"
                 visualize_object_on_image(
                     img, object_mask, v_world, object_faces,
                     args.focal_length, image_size, device, str(out_vis_overlay_path),
@@ -507,226 +732,13 @@ def main():
                 'rot_6d': object_rot_6d,
             })
 
+    # =========================================================================
+    # STEP 4: Render Hand and Object Meshes
+    # =========================================================================
     print("\n" + "=" * 70)
     print("STEP 4: Render Hand and Object Meshes")
     print("=" * 70)
 
-        # Optimize hand translation and save meshes
-    if len(hand_results) > 0:
-        print("\n" + "=" * 70)
-        print("STEP 1.5: Optimize Hand Translation and Save Meshes")
-        print("=" * 70)
-
-        img_bgr = cv2.imread(str(args.image))
-        if img_bgr is None:
-            raise RuntimeError(f"Failed to read image for visualization: {args.image}")
-        vis_all = img_bgr.copy()
-        out_dir = Path(args.output).parent
-        
-        for i, hand in enumerate(hand_results):
-            verts = torch.tensor(hand['vertices'], device=device)
-            joints_3d = torch.tensor(hand['keypoints_3d'], device=device)
-            cam_t = torch.tensor(hand['camera_translation'], device=device)
-            scaled_focal_length = float(hand.get('scaled_focal_length'))
-            renderer = MeshPyTorch3DRenderer(model_cfg, mano_faces, device, render_res=(image_size[1], image_size[0]), focal_length=scaled_focal_length)
-            if not hand['is_right']:
-                verts[:, 0] *= -1.0
-                joints_3d[:, 0] *= -1.0
-
-            joints_3d_copy_cam_t = joints_3d.clone()
-            joints_3d_copy_cam_t += cam_t
-            joints_3d_copy_cam_t[:, :2] *= -1.0
-            joints_3d_projected = project_3D_points(
-                renderer.cam_int,
-                joints_3d_copy_cam_t.detach().cpu().reshape(1, -1, 3).numpy(),
-            )
-            # Apply initial translation
-            verts_3d = verts + cam_t
-            verts_3d[:, :2] *= -1.0
-            joints_2d = torch.tensor(hand['keypoints_2d'], device=device)
-            out_path_vis_proj_verts = out_dir / f"hand_{i}_object_proj_verts.png"
-            opt_joints, opt_verts = optimize_hand_translation(
-                joints_3d_copy_cam_t,
-                verts_3d,
-                torch.tensor(joints_3d_projected, device=device),
-                args.focal_length,
-                image_size,
-                object_translation=object_results[0]['translation'],
-                object_verts=object_results[0]['v_world'],
-                debug_image=img_bgr,
-                debug_vis_path=out_path_vis_proj_verts,
-            )
-
-
-            if i == 1:
-                print(f"####opt_joints_palm_0: {opt_joints[0]}")
-                print(f"####opt_joints_finger_20: {opt_joints[20]}")
-
-            # Save pre-optimisation projected joints
-            visualize_and_save_points(
-                img_bgr, joints_3d_projected[0], i, bool(hand.get("is_right", True)),
-                out_dir / f"hand_{i}_joints3d_projected.png",
-                vis_all=vis_all,
-            )
-
-            projected_joints = project_points(
-                opt_joints,
-                args.focal_length,
-                torch.tensor([image_size[1]/2, image_size[0]/2], device=device),
-            )
-            # Save post-optimisation projected joints
-            visualize_and_save_points(
-                img_bgr,
-                projected_joints.detach().cpu().numpy() if isinstance(projected_joints, torch.Tensor) else projected_joints,
-                i, bool(hand.get("is_right", True)),
-                out_dir / f"hand_{i}_joints3d_projected_optimized.png",
-                vis_all=vis_all,
-            )
-
-                        # NOW FILTER HACO CONTACT POINTS USING THE CORRECTED HAND TRANSLATION
-            if 'contact_mask' in hand and hand['contact_mask'].any():
-                # Extract valid contact points matching object BBox (after hand optimization)
-                obj_x1, obj_y1, obj_x2, obj_y2 = args.object_bbox
-                
-                verts_3d_cv_opt = opt_verts.clone()
-                # opt_verts is natively generated using the PyTorch3D framework coordinate systems during hand optimizing. 
-                # Reverse the coordinate spaces locally here before computing the visual intersection 
-                #verts_3d_cv_opt[:, :2] *= -1.0
-                
-                verts_3d_projected_opt = project_points(
-                    verts_3d_cv_opt,
-                    args.focal_length,
-                    torch.tensor([image_size[1]/2, image_size[0]/2], device=device)
-                )
-                visualize_and_save_points(
-                    img_bgr, verts_3d_projected_opt.detach().cpu().numpy(), i, bool(hand.get("is_right", True)),
-                    out_dir / f"hand_{i}_verts_3d_projected_opt.png",
-                    vis_all=vis_all,
-                )
-                inside_box_mask = (
-                    (verts_3d_projected_opt[:, 0] >= obj_x1) &
-                    (verts_3d_projected_opt[:, 0] <= obj_x2) &
-                    (verts_3d_projected_opt[:, 1] >= obj_y1) &
-                    (verts_3d_projected_opt[:, 1] <= obj_y2)
-                )
-                #print(f"#########verts_3d_projected_opt: {verts_3d_projected_opt}")
-                #print(f"#########inside_box_mask: {inside_box_mask}")
-                
-                contact_mask_t = torch.tensor(hand['contact_mask'], device=device)
-                valid_contact_mask = contact_mask_t & inside_box_mask
-                hand['valid_contact_mask'] = valid_contact_mask.cpu().numpy()
-
-                valid_contact_points = verts_3d_projected_opt[valid_contact_mask]
-                if i == 1:
-                    print(f"i: {i}, valid_contact_points: {valid_contact_points}")
-                    # Save valid points for the object refinement optimizer (STEP 3)
-                    # It expects the PyTorch3D format, so we use original opt_verts
-                    valid_contact_vertices.append(opt_verts[valid_contact_mask])
-
-                contact_pts = (
-                    valid_contact_points.detach().cpu().numpy()
-                    if isinstance(valid_contact_points, torch.Tensor)
-                    else valid_contact_points
-                )
-                visualize_and_save_points(
-                    img_bgr, contact_pts, i, bool(hand.get("is_right", True)),
-                    out_dir / f"hand_{i}_contact_points_projected_optimized.png",
-                )
-            else:   
-                print(f"#########no contact points for hand {i}")
-                print(f"#########contact_mask: {hand['contact_mask']}")
-
-
-
-            new_cam_t = (opt_verts - verts).mean(dim=0)
-            v0_z = opt_verts[0, 2].clone()
-            opt_verts[:, 2] += (-2.0 * v0_z)
-            
-            # Update hand_results
-            hand['camera_translation'] = new_cam_t.cpu().numpy()
-                        
-            # Save OBJ (opt_verts is already in world space)
-            out_path_obj = Path(args.output).parent / f"hand_{i}_optimized.obj"
-            save_mesh_obj(str(out_path_obj), opt_verts.cpu().numpy(), mano_faces)
-
-        out_path_vis_all = out_dir / "hands_joints3d_projected_all.png"
-        cv2.imwrite(str(out_path_vis_all), vis_all)
-    
-    print("\n" + "=" * 70)
-
-    # --------------------------------------------------------------------------------------
-    # STEP 3: Object Pose Refinement using accurate Hand Contact Points
-    # --------------------------------------------------------------------------------------
-    print("\n" + "=" * 70)
-    print(f"STEP 3: Refine Object Pose with Extracted Contacts")
-    print("=" * 70)
-
-    if len(object_results) > 0:
-        obj_idx = 0
-        obj_data = object_results[0]
-        
-        object_verts = obj_data['verts']
-        object_faces = obj_data['faces']
-        object_rotation = obj_data['rotation']
-        object_translation_final = obj_data['translation']
-        object_articulation = obj_data['articulation']
-        delimiter = obj_data['delimiter']
-        object_mask = obj_data['mask']
-        object_rot_6d = obj_data['rot_6d']
-    
-        if object_translation_final.ndim == 1:
-            t_init = object_translation_final.unsqueeze(0)
-        else:
-            t_init = object_translation_final
-        
-        # Gather the global filtered contact points collected during hand loop
-        #print(f"valid_contact_vertices: {valid_contact_vertices}")
-        hand_contact_points_3d_full = torch.cat(valid_contact_vertices, dim=0)
-
-        axis_final = torch.tensor(args.axis, dtype=torch.float32).float().view(1, 3).to(device)
-
-        print(f"Refining pose in full image context using validated contacts...")
-        object_translation_final, object_rotation_final, object_rot_6d, rot_axis_angle, loss_refine = run_refinement_optimizer(
-            device=device,
-            verts=object_verts,
-            faces=object_faces,
-            mask=object_mask,
-            focal_length=args.focal_length,
-            image_size=image_size,
-            axis=axis_final,
-            delimiter=delimiter,
-            num_iters=300,
-            lr=1e-3,
-            rot_6d=object_rot_6d,
-            trans=t_init,
-            arti=object_articulation,
-            hand_contact_points_3d=hand_contact_points_3d_full,
-            w_contact=10.0,
-        )
-        print(f"Refinement Complete! Final Loss: {loss_refine:.6f}")
-
-        # Compute world-space vertices and save OBJ
-        if object_rotation_final.ndim == 3:
-            object_rotation_final = object_rotation_final[0]
-        v_world_contact = apply_object_transform(
-            object_verts, delimiter, axis_final, object_articulation,
-            object_rotation_final, object_translation_final.to(device),
-        )
-
-        out_path_obj_save = Path(args.output).parent / f"object_{obj_idx}_optimized_contact.obj"
-        save_mesh_obj(str(out_path_obj_save), v_world_contact.detach().cpu().numpy(),
-                      object_faces.detach().cpu().numpy())
-
-        # Update object results so the renderer uses the contact-refined version
-        v_world_save = v_world_contact.detach().cpu().numpy()
-        v_world_save[:, 2] *= -1.0  # Negate for render_hand_and_object consistency
-        object_results[0]['v_world'] = v_world_save
-        object_results[0]['translation'] = object_translation_final
-        object_results[0]['rotation'] = rot_axis_angle
-        object_results[0]['rot_6d'] = object_rot_6d
-    # --------------------------------------------------------------------------------------
-
-    
     render_hand_and_object(
         args.image,
         object_results,
@@ -738,6 +750,10 @@ def main():
         axis=torch.tensor(args.axis, dtype=torch.float32).to(device),
         hand_results=hand_results)
     
+    _log_file.write("\n# Run complete.\n")
+    _log_file.close()
+    print(f"Log saved to: {_log_path}")
+
     print("\n" + "=" * 70)
     print("Done!")
     print("=" * 70)

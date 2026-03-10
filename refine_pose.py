@@ -83,6 +83,7 @@ class RefinementSilhouetteOptimizer(nn.Module):
         w_fp=10.0,
         hand_contact_points_3d=None,
         w_contact=100.0,
+        contact_target_indices=None,
     ):
         super().__init__()
         self.device = device
@@ -91,6 +92,7 @@ class RefinementSilhouetteOptimizer(nn.Module):
         self.w_fp = w_fp
         self.w_contact = w_contact
         self.hand_contact_points_3d = hand_contact_points_3d
+        self.contact_target_indices = contact_target_indices if contact_target_indices is not None else [6822, 1948, 10206, 2620, 7714, 3035]
 
         self.lr_trans = lr
         self.lr_trans_z = lr
@@ -262,8 +264,7 @@ class RefinementSilhouetteOptimizer(nn.Module):
             # We want distance from each hand contact point to the nearest object vertex
             hand_pts = self.hand_contact_points_3d.to(self.device).unsqueeze(0) # (1, N, 3)
             
-            target_indices = [6822, 1948, 10206, 2620, 7714, 3035]
-            valid_indices = [idx for idx in target_indices if idx < verts_world.shape[1]]
+            valid_indices = [idx for idx in self.contact_target_indices if idx < verts_world.shape[1]]
             
             if len(valid_indices) > 0:
                 target_verts_world = verts_world[:, valid_indices, :]
@@ -395,7 +396,8 @@ class RefinementSilhouetteOptimizer(nn.Module):
 
     def optimize(self, debug_out_dir=None):
         if debug_out_dir is None:
-            debug_out_dir = os.path.dirname(os.path.abspath(__file__))
+            debug_out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+        os.makedirs(debug_out_dir, exist_ok=True)
         loss = self._run_optimization_loop(debug_out_dir=debug_out_dir)
         print(f"Refinement Loss: {loss:.4f} with Translation: {self.trans.detach().cpu().numpy()}")
         with torch.no_grad():

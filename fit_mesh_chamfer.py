@@ -85,6 +85,7 @@ class MonoSilhouetteOptimizer(nn.Module):
         rot_reg_weight=0.0,
         hand_contact_points_3d=None,
         w_contact=100.0,
+        contact_target_indices=None,
     ):
         super().__init__()
         self.device = device
@@ -94,6 +95,7 @@ class MonoSilhouetteOptimizer(nn.Module):
         self.rot_reg_weight = rot_reg_weight
         self.hand_contact_points_3d = hand_contact_points_3d
         self.w_contact = w_contact
+        self.contact_target_indices = contact_target_indices if contact_target_indices is not None else [6822, 1948, 10206, 2620, 7714, 3035]
 
         if lr_rot is None: lr_rot = lr
         if lr_trans is None: lr_trans = lr
@@ -233,7 +235,9 @@ class MonoSilhouetteOptimizer(nn.Module):
         )
 
         # Debug: Save edges to verify computation
-        self.debug_save_edge_points("debug_edges.png")
+        _outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+        os.makedirs(_outputs_dir, exist_ok=True)
+        self.debug_save_edge_points(os.path.join(_outputs_dir, "debug_edges.png"))
 
     def debug_save_edge_points(self, path="debug_edges.png"):
         H, W = self.image_size
@@ -312,21 +316,17 @@ class MonoSilhouetteOptimizer(nn.Module):
         loss_contact = 0.0
         if self.hand_contact_points_3d is not None and len(self.hand_contact_points_3d) > 0:
             hand_pts = self.hand_contact_points_3d.to(self.device).unsqueeze(0)
-            
-            target_indices = [6822, 1948, 10206, 2620, 7714, 3035]
-            valid_indices = [idx for idx in target_indices if idx < verts_world.shape[1]]
-            
-            #if len(valid_indices) > 0:
-            target_verts_world = verts_world[:, valid_indices, :]
-            dists = torch.cdist(hand_pts, target_verts_world)
-            #else:
-            #    dists = torch.cdist(hand_pts, verts_world)
-                
+            valid_indices = [idx for idx in self.contact_target_indices if idx < verts_world.shape[1]]
+            if len(valid_indices) > 0:
+                target_verts_world = verts_world[:, valid_indices, :]
+                dists = torch.cdist(hand_pts, target_verts_world)
+            else:
+                dists = torch.cdist(hand_pts, verts_world)
             loss_contact = dists.min(dim=2).values.mean()
             loss = loss + self.w_contact * loss_contact
         return loss, loss_tgt, loss_iou, loss_contact
 
-    def initialize_pose(self, search_rot=True, search_trans=True, verbose=True):
+    def initialize_pose(self, search_rot=True, search_trans=True, verbose=True, step_rot=90):
         if not search_rot and not search_trans:
             if verbose:
                 print("Skipping initialization search (using provided/default pose).")
@@ -361,7 +361,6 @@ class MonoSilhouetteOptimizer(nn.Module):
         
         # Rotations
         if search_rot:
-            step_rot = 180
             angles = np.arange(0, 360, step_rot)
             rot_combinations = list(itertools.product(angles, angles, angles))
         else:
@@ -469,15 +468,7 @@ class MonoSilhouetteOptimizer(nn.Module):
         imwrite(path, sil_uint8)
         print(f"Saved debug silhouette to: {path}")
 
-    def _run_optimization_loop(self, out_dir=None):
-        # Scheduler
-        """
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer, 
-            T_max=self.num_iters, 
-            eta_min=5e-4
-        )
-        """
+    def _run_optimization_loop(self, out_dir=None, log_file=None, run_label=""):
         final_loss = float('inf')
 
         for i in range(self.num_iters):
@@ -490,45 +481,49 @@ class MonoSilhouetteOptimizer(nn.Module):
             with torch.no_grad():
                 self.arti.data.clamp_(0.0, 1.0)
 
-            #scheduler.step()
-            
             final_loss = loss.item()
 
             if i % 10 == 0:
-                print(f"loss at iteration {i}: {loss.item():.4f}")
+                loss_contact_val = loss_contact if isinstance(loss_contact, float) else loss_contact.item()
+                print(f"loss at iteration {i}: {loss.item():.4f} (Tgt={loss_tgt.item():.4f}, IoU={loss_iou.item():.4f}, Contact={loss_contact_val:.4f})")
 
-            # Save silhouette image every 10 iterations if out_dir is set
-            if out_dir and i % 10 == 0:
-                print(f"loss at iteration {i}: {loss.item():.4f} (Contact={loss_contact if isinstance(loss_contact, float) else loss_contact.item():.4f})")
-                with torch.no_grad():
-                    sil, _ = self.forward(render=True)
-                    sil_np = sil.detach().cpu().numpy()
-                sil_uint8 = (sil_np.clip(0.0, 1.0) * 255).astype("uint8")
-                img_path = os.path.join(out_dir, f"silhouette_iter_{i:04d}.png")
-            
-            #if i % 10 == 0:
-            #    print(f"Articulation parameters at iteration {i}: {self.arti}")
-            #     print(f"Iter {i}: Loss={loss.item():.4f} (Tgt={loss_tgt.item():.4f}, IoU={1.0-loss_iou.item():.4f}, IoU_Loss={loss_iou.item():.4f}")
+                if log_file is not None:
+                    with torch.no_grad():
+                        R = self.rot6d_to_matrix(self.rot_6d)[0]
+                        rot_aa = matrix_to_axis_angle(R.unsqueeze(0))[0]
+                        rot_deg = rot_aa * 180.0 / torch.pi
+                        rx, ry, rz = rot_deg[0].item(), rot_deg[1].item(), rot_deg[2].item()
+                        tx, ty, tz = self.trans[0, 0].item(), self.trans[0, 1].item(), self.trans[0, 2].item()
+                        arti_deg = (self.arti[0, 0] * self.max_arti_rad * 180.0 / torch.pi).item()
+                    log_file.write(
+                        f"{run_label}iter={i:04d}  "
+                        f"loss={loss.item():.6f}  loss_tgt={loss_tgt.item():.6f}  "
+                        f"loss_iou={loss_iou.item():.6f}  loss_contact={loss_contact_val:.6f}  "
+                        f"rot_aa_deg=({rx:.3f},{ry:.3f},{rz:.3f})  "
+                        f"trans=({tx:.4f},{ty:.4f},{tz:.4f})  "
+                        f"arti_deg={arti_deg:.3f}\n"
+                    )
+                    log_file.flush()
 
         return final_loss
 
-    def optimize(self, out_dir: str = "optim_silhouettes", search_rot: bool = True, search_trans: bool = True):
+    def optimize(self, out_dir: str = None, search_rot: bool = True, search_trans: bool = True, log_file=None, step_rot: int = 90):
         """Run the optimization loop.
 
         Args:
             out_dir: Directory where intermediate silhouette images will be saved.
-                     A debug image of the initial pose and then one image every
-                     10 iterations will be written here.
             search_rot: Whether to perform grid search for initial rotation.
             search_trans: Whether to perform grid search for initial translation.
+            log_file: Open file object to write per-iteration loss/rotation logs.
         """
 
+        if out_dir is None:
+            out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs", "optim_silhouettes")
         # Create output directory once
         os.makedirs(out_dir, exist_ok=True)
 
         # Define search space for rotations
         if search_rot:
-            step_rot = 180
             angles = np.arange(0, 360, step_rot)
             rot_combinations = list(itertools.product(angles, angles, angles))
         else:
@@ -555,7 +550,7 @@ class MonoSilhouetteOptimizer(nn.Module):
                 self.rot_6d.data.copy_(rot_6d_init)
             
             # 2. Initialize Translation (Search best Z for this rotation)
-            self.initialize_pose(search_rot=False, search_trans=search_trans, verbose=False)
+            self.initialize_pose(search_rot=False, search_trans=search_trans, verbose=False, step_rot=step_rot)
 
             # 3. Run Optimization for this initialization
             # Reset optimizer
@@ -568,7 +563,8 @@ class MonoSilhouetteOptimizer(nn.Module):
             )
             
             # Run the loop
-            loss = self._run_optimization_loop(out_dir=None)
+            run_label = f"run={i+1:02d}  rot={rot_item}  "
+            loss = self._run_optimization_loop(out_dir=None, log_file=log_file, run_label=run_label)
             
             print(f"Run {i+1}/{len(rot_combinations)} (Rot: {rot_item}): Final Loss = {loss:.4f}")
 

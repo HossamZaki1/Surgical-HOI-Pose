@@ -53,6 +53,13 @@ OBJECT_MESH_MAPPING = {
     #'Tweezers': 'sam3/objects/PinzetteDeBakey.obj',
 }
 
+# Per-object vertex indices used as contact targets in the contact loss.
+CONTACT_TARGET_INDICES = {
+    "Forceps":  [6822, 1948, 10206, 2620, 7714, 3035],
+    "Tweezers": [1318, 20199, 35335, 18796],
+    "default":  [6822, 1948, 10206, 2620, 7714, 3035],
+}
+
 
 # ---------------------------------------------------------------------------
 # Basic geometry
@@ -528,10 +535,6 @@ def optimize_hand_translation(
     focal_length: float,
     img_dim: tuple,
     num_iters: int = 1000,
-    object_translation: torch.Tensor = None,
-    object_verts=None,
-    debug_image=None,
-    debug_vis_path=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Optimise a translation T to minimise hand keypoint reprojection error.
@@ -543,35 +546,14 @@ def optimize_hand_translation(
     device     = joints_3d.device
     img_center = torch.tensor([img_dim[1] / 2.0, img_dim[0] / 2.0], device=device)
 
-    object_verts = torch.tensor(object_verts, dtype=torch.float32).to(device)
-    proj_verts   = project_points(object_verts, focal_length, img_center)
-
-    if debug_vis_path is not None and debug_image is not None:
-        vis_img = debug_image.copy()
-        for x, y in proj_verts.detach().cpu().numpy():
-            if not np.isnan(x) and not np.isnan(y):
-                cv2.circle(vis_img, (int(x), int(y)), 2, (0, 255, 0), -1)
-        cv2.imwrite(str(debug_vis_path), vis_img)
-        print(f"Saved proj_verts visualization to {debug_vis_path}")
-
-    if False: #object_translation is not None:
-        object_translation = object_translation.clone()
-        object_translation[0, 2] *= -1
-        obj_mean    = object_translation.mean(dim=0, keepdim=True)
-        joints_mean = joints_3d.mean(dim=0, keepdim=True)
-        diff        = obj_mean - joints_mean
-        translation = nn.Parameter(
-            torch.tensor([diff[0, 0], diff[0, 1], diff[0, 2]], device=device)
-        )
-    else:
-        # Initialize so that mean of translated joints is ~ (0, 0, 0.6)
-        joints_mean = joints_3d.mean(dim=0)
-        target_center = torch.tensor([0.0, 0.0, -0.6], device=device, dtype=joints_3d.dtype)
-        print("##########target_center:", target_center)
-        print("##########joints_mean:", joints_mean)
-        translation_init = target_center - joints_mean
-        translation = nn.Parameter(translation_init.clone())
-        print("##########verts_translated:", verts_3d + translation)
+    # Initialize so that mean of translated joints is ~ (0, 0, 0.6)
+    joints_mean = joints_3d.mean(dim=0)
+    target_center = torch.tensor([0.0, 0.0, -0.6], device=device, dtype=joints_3d.dtype)
+    #print("##########target_center:", target_center)
+    #print("##########joints_mean:", joints_mean)
+    translation_init = target_center - joints_mean
+    translation = nn.Parameter(translation_init.clone())
+    #print("##########verts_translated:", verts_3d + translation)
 
     # Log initial projection
     translated_joints = joints_3d + translation #obj_mean - joints_mean
@@ -609,6 +591,9 @@ def fit_object_mesh(
     search_trans: bool = True,
     hand_contact_points_3d: Optional[torch.Tensor] = None,
     w_contact: float = 1.0,
+    step_rot: int = 90,
+    contact_target_indices: Optional[List[int]] = None,
+    log_file=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Fit an object mesh to a segmentation mask.
@@ -631,11 +616,12 @@ def fit_object_mesh(
         init_rot_6d=init_rot_6d,
         hand_contact_points_3d=hand_contact_points_3d,
         w_contact=1.0,
+        contact_target_indices=contact_target_indices,
     )
 
     print(f"Optimizing object mesh for {num_iters} iterations...")
     rot_axis3d, trans, arti, final_loss, fitted_silhouette, rot_6d = optimizer.optimize(
-        search_rot=search_rot, search_trans=search_trans,
+        search_rot=search_rot, search_trans=search_trans, log_file=log_file, step_rot=step_rot,
     )
     with torch.no_grad():
         fitted_silhouette = optimizer.forward(render=True)[0]
@@ -660,6 +646,7 @@ def run_refinement_optimizer(
     arti: torch.Tensor,
     hand_contact_points_3d: Optional[torch.Tensor] = None,
     w_contact: float = 2.0,
+    contact_target_indices: Optional[List[int]] = None,
 ):
     """
     Wrap RefinementSilhouetteOptimizer for a single optimise() call.
@@ -675,6 +662,7 @@ def run_refinement_optimizer(
         init_rot=rot_6d, init_trans=trans, init_arti=arti,
         hand_contact_points_3d=hand_contact_points_3d,
         w_contact=w_contact,
+        contact_target_indices=contact_target_indices,
     )
     return optimizer.optimize()
 
