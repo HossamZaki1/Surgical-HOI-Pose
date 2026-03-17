@@ -116,11 +116,10 @@ def main():
     parser.add_argument("--no-search-trans", action="store_true", default=False)
     parser.add_argument("--step-rot", type=int, default=90, choices=[45, 90, 180],
                         help="Rotation grid-search step size in degrees (45, 90, or 180)")
-    parser.add_argument("--palmar-contact-only", action="store_true", default=False,
+    parser.add_argument("--palmar-only", action="store_true", default=False,
                         help="Discard dorsal HACO contact points; keep only palmar-side vertices")
-    parser.add_argument("--use-contact-for-fitting", action="store_true", default=True,
-                        help="Pass hand contact points to fit_object_mesh (STEP 2); "
-                             "they are always used in run_refinement_optimizer (STEP 3)")
+    parser.add_argument("--no-contact", action="store_true", default=False,
+                        help="Do not pass hand contact points to fit_object_mesh; ")
     
     # Camera
     parser.add_argument("--focal-length", type=float, default=1430.0,
@@ -338,6 +337,10 @@ def main():
             if not hand['is_right']:
                 verts[:, 0] *= -1.0
                 joints_3d[:, 0] *= -1.0
+                # X-flip mirrors the mesh, reversing face winding; swap columns 1 & 2 to restore outward normals
+                hand_faces = mano_faces[:, [0, 2, 1]]
+            else:
+                hand_faces = mano_faces
 
             joints_3d_copy_cam_t = joints_3d.clone()
             joints_3d_copy_cam_t += cam_t
@@ -413,13 +416,17 @@ def main():
                 contact_mask_t = torch.tensor(hand['contact_mask'], device=device)
                 valid_contact_mask = contact_mask_t & inside_box_mask
 
-                if args.palmar_contact_only:
-                    palmar_mask = compute_palmar_mask(opt_verts, mano_faces, opt_joints)
+                if args.palmar_only:
+                    palmar_mask = compute_palmar_mask(opt_verts, hand_faces, opt_joints)
                     n_before = valid_contact_mask.sum().item()
                     valid_contact_mask = valid_contact_mask & palmar_mask
                     print(f"  Palmar filter: {n_before} → {valid_contact_mask.sum().item()} contact vertices")
 
                 hand['valid_contact_mask'] = valid_contact_mask.cpu().numpy()
+
+                v0_z = opt_verts[0, 2].clone()
+                opt_verts[:, 2] += (-2.0 * v0_z)
+
 
                 valid_contact_points = verts_3d_projected_opt[valid_contact_mask]
                 if i == 0:
@@ -442,15 +449,16 @@ def main():
                 print(f"#########contact_mask: {hand['contact_mask']}")
 
             new_cam_t = (opt_verts - verts).mean(dim=0)
-            v0_z = opt_verts[0, 2].clone()
-            opt_verts[:, 2] += (-2.0 * v0_z)
+            #v0_z = opt_verts[0, 2].clone()
+            #opt_verts[:, 2] += (-2.0 * v0_z)
             
             # Update hand_results
             hand['camera_translation'] = new_cam_t.cpu().numpy()
+            #hand['opt_verts'] = opt_verts.cpu().numpy()
                         
             # Save OBJ (opt_verts is already in world space)
             out_path_obj = Path(args.output).parent / f"hand_{i}_optimized.obj"
-            save_mesh_obj(str(out_path_obj), opt_verts.cpu().numpy(), mano_faces)
+            save_mesh_obj(str(out_path_obj), opt_verts.cpu().numpy(), hand_faces)
 
         out_path_vis_all = out_dir / "hands_joints3d_projected_all.png"
         cv2.imwrite(str(out_path_vis_all), vis_all)
@@ -619,10 +627,10 @@ def main():
                 init_rot=args.init_rot,
                 search_rot=args.init_rot is None,
                 search_trans=True,
-                hand_contact_points_3d=hand_contact_points_3d_full if args.use_contact_for_fitting else None,
+                hand_contact_points_3d=hand_contact_points_3d_full if not(args.no_contact) else None,
                 w_contact=10.0,
                 step_rot=args.step_rot,
-                contact_target_indices=_contact_indices,
+                contact_target_indices=_contact_indices if not(args.no_contact) else None,
                 log_file=_log_file,
             )
 
@@ -718,9 +726,9 @@ def main():
                 rot_6d=object_rot_6d,
                 trans=t_init,
                 arti=object_articulation,
-                hand_contact_points_3d=hand_contact_points_3d_full,
+                hand_contact_points_3d=hand_contact_points_3d_full if not(args.no_contact) else None,
                 w_contact=10.0,
-                contact_target_indices=_contact_indices,
+                contact_target_indices=_contact_indices if not(args.no_contact) else None,
             )
             print(f"Refinement Complete! Final Loss: {loss_refine:.6f}")
 
