@@ -709,10 +709,14 @@ def fit_object_mesh(
     search_rot: bool = True,
     search_trans: bool = True,
     hand_contact_points_3d: Optional[torch.Tensor] = None,
+    w_chamfer: float = 1.0,
     w_contact: float = 1.0,
+    w_iou: float = 10.0,
     step_rot: int = 90,
     contact_target_indices: Optional[List[int]] = None,
     log_file=None,
+    init_rot_6d_raw: Optional[List[float]] = None,
+    simplify: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Fit an object mesh to a segmentation mask.
@@ -721,7 +725,9 @@ def fit_object_mesh(
         rot_axis3d, trans, arti, fitted_silhouette, rot_6d
     """
     init_rot_6d = None
-    if init_rot is not None:
+    if init_rot_6d_raw is not None:
+        init_rot_6d = torch.tensor(init_rot_6d_raw, dtype=torch.float32).view(1, 6)
+    elif init_rot is not None:
         euler       = torch.tensor(init_rot, dtype=torch.float32) * np.pi / 180.0
         R           = euler_angles_to_matrix(euler.unsqueeze(0), "XYZ")
         init_rot_6d = matrix_to_rotation_6d(R)
@@ -734,8 +740,11 @@ def fit_object_mesh(
         lr_rot=1e-1, lr_trans=2e-3, lr_arti=1e-2,
         init_rot_6d=init_rot_6d,
         hand_contact_points_3d=hand_contact_points_3d,
-        w_contact=1.0,
+        w_chamfer=w_chamfer,
+        w_contact=w_contact,
+        w_iou=w_iou,
         contact_target_indices=contact_target_indices,
+        simplify=simplify,
     )
 
     print(f"Optimizing object mesh for {num_iters} iterations...")
@@ -764,14 +773,18 @@ def run_refinement_optimizer(
     trans: torch.Tensor,
     arti: torch.Tensor,
     hand_contact_points_3d: Optional[torch.Tensor] = None,
+    w_chamfer: float = 1.0,
     w_contact: float = 2.0,
+    w_iou: float = 20.0,
     contact_target_indices: Optional[List[int]] = None,
+    simplify: bool = False,
 ):
     """
     Wrap RefinementSilhouetteOptimizer for a single optimise() call.
 
     Returns:
-        (translation_final, rotation_matrix_final, rot_6d, rot_axis_angle, loss)
+        (translation_final, rotation_matrix_final, rot_6d, rot_axis_angle,
+         loss, loss_chamfer, loss_iou, loss_contact)
     """
     optimizer = RefinementSilhouetteOptimizer(
         device=device, verts=verts, faces=faces, mask=mask,
@@ -780,8 +793,11 @@ def run_refinement_optimizer(
         num_iters=num_iters, lr=lr,
         init_rot=rot_6d, init_trans=trans, init_arti=arti,
         hand_contact_points_3d=hand_contact_points_3d,
+        w_chamfer=w_chamfer,
         w_contact=w_contact,
+        w_iou=w_iou,
         contact_target_indices=contact_target_indices,
+        simplify=simplify,
     )
     return optimizer.optimize()
 
@@ -982,26 +998,6 @@ def render_hand_and_object(
         )
         alpha   = hands_rgba[:, :, 3:4] * 0.8
         out_rgb = hands_rgba[:, :, :3] * alpha + out_rgb * (1.0 - alpha)
-
-        # Draw HACO contact points in yellow
-        for hand_data in hand_results:
-            if 'contact_mask' in hand_data and 'valid_contact_mask' in hand_data:
-                valid_mask = hand_data['valid_contact_mask']
-                if valid_mask.any():
-                    v      = torch.tensor(hand_data["vertices"], device=device)
-                    if not hand_data['is_right']:
-                        v[:, 0] *= -1.0
-                    cam_t  = torch.tensor(hand_data["camera_translation"], device=device)
-                    pts_3d = (v + cam_t)[valid_mask]
-                    scaled_f_val = float(hand_data.get('scaled_focal_length', focal_length))
-                    pts_2d = project_points(
-                        pts_3d, scaled_f_val,
-                        torch.tensor([W / 2, H / 2], device=device),
-                    ).detach().cpu().numpy()
-                    for p in pts_2d:
-                        px, py = int(p[0]), int(p[1])
-                        if 0 <= px < W and 0 <= py < H:
-                            out_rgb[py-1:py+2, px-1:px+2, :] = [1.0, 1.0, 0.0]
     else:
         if len(hand_results) == 0:
             print("Warning: No hands to render")

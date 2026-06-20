@@ -27,6 +27,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"   # required by torch deterministic mode
 
 import argparse
+import json
 import random
 import numpy as np
 import torch
@@ -101,7 +102,7 @@ def main():
     
     # Object fitting
     parser.add_argument("--object", type=str, default=None,
-                        choices=["Forceps", "Tweezers", "TweezersDeBakey"],
+                        choices=["Forceps", "Tweezers", "TweezersDeBakey", "Kornzange"],
                         help="Object class: determines mesh path and articulation axis automatically")
     parser.add_argument("--object-mesh", type=str, default=None,
                         help="Path to object mesh OBJ file (overrides --object; optional if using object detection)")
@@ -112,12 +113,24 @@ def main():
                         help="Articulation axis (overrides the axis inferred from --object)")
     parser.add_argument("--init-rot", type=float, nargs=3, default=None,
                         help="Initial rotation (Euler angles in degrees)")
+    parser.add_argument("--init-rot-6d", type=float, nargs=6, default=None,
+                        help="Initial rotation as 6D representation (6 floats); takes precedence over --init-rot")
+    parser.add_argument("--init-trans", type=float, nargs=3, default=None,
+                        metavar=("TX", "TY", "TZ"),
+                        help="Initial translation (full-image coords) from previous frame; "
+                             "used as init for the refinement step")
     parser.add_argument("--no-search-rot", action="store_true", default=False)
     parser.add_argument("--no-search-trans", action="store_true", default=False)
     parser.add_argument("--step-rot", type=int, default=90, choices=[45, 90, 180],
                         help="Rotation grid-search step size in degrees (45, 90, or 180)")
     parser.add_argument("--palmar-only", action="store_true", default=False,
                         help="Discard dorsal HACO contact points; keep only palmar-side vertices")
+    parser.add_argument("--w-chamfer", type=float, default=1.0,
+                        help="Weight for Chamfer loss (default: 1.0)")
+    parser.add_argument("--w-contact", type=float, default=10.0,
+                        help="Weight for contact loss (default: 10.0)")
+    parser.add_argument("--w-iou", type=float, default=10.0,
+                        help="Weight for IoU loss (default: 10.0)")
     parser.add_argument("--no-contact", action="store_true", default=False,
                         help="Do not pass hand contact points to fit_object_mesh; ")
     
@@ -136,6 +149,12 @@ def main():
     parser.add_argument("--out-visualization", type=str, default="outputs/fit_result.png",
                     help="Output visualization comparing mask and fitted mesh")
 
+    parser.add_argument("--mask", type=int, default=1, choices=[1, 2, 3],
+                        help="Which SAM3 mask to use (1=best, 2=second, 3=third)")
+
+    parser.add_argument("--simple", action="store_true", default=False,
+                        help="Simplify the mesh before optimization (fewer faces for speed)")
+
     parser.add_argument("--denoise", action="store_true", default=True,
                         help="Apply denoising to the input image")
 
@@ -149,6 +168,8 @@ def main():
         "Forceps":        {"mesh": str(_script_dir_early / "objects" / "KlemmeOverholt.obj"),         "axis": [0.0, -1.0, 0.0]},
         "Tweezers":       {"mesh": str(_script_dir_early / "objects" / "PinzetteMittelbreit_Split.obj"), "axis": [-1.0, 0.0, 0.0]},
         "TweezersDeBakey":{"mesh": str(_script_dir_early / "objects" / "PinzetteDeBakey_Split.obj"),  "axis": [-1.0, 0.0, 0.0]},
+        "Kornzange":      {"mesh": str(_script_dir_early / "objects" / "Kornzange.obj"),         "axis": [0.0, -1.0, 0.0]},
+
     }
 
     if args.object is not None:
@@ -451,9 +472,15 @@ def main():
             new_cam_t = (opt_verts - verts).mean(dim=0)
             #v0_z = opt_verts[0, 2].clone()
             #opt_verts[:, 2] += (-2.0 * v0_z)
-            
-            # Update hand_results
-            hand['camera_translation'] = new_cam_t.cpu().numpy()
+
+            # Keep HaMeR's original camera_translation for rendering (STEP 4 feeds
+            # the native HaMeR vertices + camera_translation into HaMeR's pyrender
+            # Renderer, which expects them in HaMeR's own frame). The reconstructed
+            # new_cam_t mixes the PyTorch3D world frame of opt_verts with the
+            # HaMeR-local verts, so overwriting camera_translation with it placed the
+            # mesh in an inconsistent frame and produced clipped silver-polygon
+            # artifacts. Store it under a separate key instead of overwriting.
+            hand['camera_translation_opt'] = new_cam_t.cpu().numpy()
             #hand['opt_verts'] = opt_verts.cpu().numpy()
                         
             # Save OBJ (opt_verts is already in world space)
@@ -474,6 +501,7 @@ def main():
     
     # List to store results for all objects
     object_results = []
+    frame_losses = {}  # keyed by "obj_<idx>_loss_{total,chamfer,iou,contact}"
     
     # Process each detected object
     if len(object_detections) == 0:
@@ -525,7 +553,11 @@ def main():
             except Exception as e:
                 print(f"Failed to visualize top 3 masks: {e}")
             
-            object_mask = top_masks[1]
+            mask_idx = args.mask - 1  # convert 1-based to 0-based
+            if mask_idx >= len(top_masks):
+                print(f"WARNING: --mask {args.mask} requested but only {len(top_masks)} masks available. Using mask 1.")
+                mask_idx = 0
+            object_mask = top_masks[mask_idx]
             if object_mask is None:
                 continue
 
@@ -614,6 +646,7 @@ def main():
             #########################################FIX HERE, AXIS SHOULD BE LIKE FIT MESH CHAMFER
             _log_file.write(f"\n## STEP 2 — Object {obj_idx}: {obj_det['class_name']}  mesh={obj_det['mesh_path']}\n")
             _log_file.flush()
+            _has_init = args.init_rot is not None or args.init_rot_6d is not None
             object_rotation, object_translation, object_articulation, fitted_silhouette, object_rot_6d = fit_object_mesh(
                 object_verts,
                 object_faces,
@@ -625,13 +658,17 @@ def main():
                 device,
                 num_iters=args.num_iters,
                 init_rot=args.init_rot,
-                search_rot=args.init_rot is None,
-                search_trans=True,
-                hand_contact_points_3d=hand_contact_points_3d_full if not(args.no_contact) else None,
-                w_contact=10.0,
+                search_rot=not _has_init and not args.no_search_rot,
+                search_trans=not args.no_search_trans,
+                #hand_contact_points_3d=hand_contact_points_3d_full if not(args.no_contact) else None,
+                #w_contact=10.0,
                 step_rot=args.step_rot,
-                contact_target_indices=_contact_indices if not(args.no_contact) else None,
+                #contact_target_indices=_contact_indices if not(args.no_contact) else None,
                 log_file=_log_file,
+                init_rot_6d_raw=args.init_rot_6d,
+                simplify=args.simple,
+                w_chamfer=args.w_chamfer,
+                w_iou=args.w_iou,
             )
 
             # Create visualization
@@ -706,13 +743,19 @@ def main():
             print(f"STEP 3: Refine Object {obj_idx+1} Translation/Pose in Full Image")
             print("=" * 70)
 
-            if object_translation_final.ndim == 1:
+            # Use propagated translation from previous frame if available,
+            # otherwise fall back to the crop→full-image transformed result.
+            if args.init_trans is not None:
+                t_init = torch.tensor(args.init_trans, dtype=torch.float32).unsqueeze(0)
+                print(f"Using propagated translation as refinement init: {args.init_trans}")
+            elif object_translation_final.ndim == 1:
                 t_init = object_translation_final.unsqueeze(0)
             else:
                 t_init = object_translation_final
 
             print(f"Refining pose in full image context...")
-            object_translation_final, object_rotation_final, object_rot_6d, rot_axis_angle, loss_refine = run_refinement_optimizer(
+            (object_translation_final, object_rotation_final, object_rot_6d,
+             rot_axis_angle, loss_refine, loss_chamfer, loss_iou, loss_contact) = run_refinement_optimizer(
                 device=device,
                 verts=object_verts,
                 faces=object_faces,
@@ -727,10 +770,18 @@ def main():
                 trans=t_init,
                 arti=object_articulation,
                 hand_contact_points_3d=hand_contact_points_3d_full if not(args.no_contact) else None,
-                w_contact=10.0,
+                w_chamfer=args.w_chamfer,
+                w_contact=args.w_contact,
+                w_iou=args.w_iou,
                 contact_target_indices=_contact_indices if not(args.no_contact) else None,
+                simplify=args.simple,
             )
-            print(f"Refinement Complete! Final Loss: {loss_refine:.6f}")
+            print(f"Refinement Complete! Final Loss: {loss_refine:.6f} "
+                  f"(Chamfer={loss_chamfer:.6f}, IoU={loss_iou:.6f}, Contact={loss_contact:.6f})")
+            frame_losses[f"obj_{obj_idx}_loss_total"]   = float(loss_refine)
+            frame_losses[f"obj_{obj_idx}_loss_chamfer"] = float(loss_chamfer)
+            frame_losses[f"obj_{obj_idx}_loss_iou"]     = float(loss_iou)
+            frame_losses[f"obj_{obj_idx}_loss_contact"] = float(loss_contact)
 
             # Compute world-space vertices (used for both OBJ export and overlay)
             if object_rotation_final.ndim == 3:
@@ -743,6 +794,20 @@ def main():
             out_path_obj_save = Path(args.output).parent / f"object_{obj_idx}_optimized.obj"
             save_mesh_obj(str(out_path_obj_save), v_world.detach().cpu().numpy(),
                           object_faces.detach().cpu().numpy())
+
+            # Save final 6D rotation for batch propagation to next frame
+            rot_6d_path = Path(args.output).parent / f"rot_6d_obj{obj_idx}.txt"
+            rot_6d_vals = object_rot_6d.detach().cpu().view(-1).tolist()
+            with open(rot_6d_path, "w") as f:
+                f.write(" ".join(f"{v:.8f}" for v in rot_6d_vals) + "\n")
+            print(f"Saved rot_6d to: {rot_6d_path}")
+
+            # Save final translation for batch propagation to next frame
+            trans_path = Path(args.output).parent / f"trans_obj{obj_idx}.txt"
+            trans_vals = object_translation_final.detach().cpu().view(-1).tolist()
+            with open(trans_path, "w") as f:
+                f.write(" ".join(f"{v:.8f}" for v in trans_vals) + "\n")
+            print(f"Saved trans to: {trans_path}")
 
             try:
                 print("Generating post-refinement overlay...")
@@ -767,6 +832,13 @@ def main():
                 'mask': object_mask,
                 'rot_6d': object_rot_6d,
             })
+
+    # Save per-frame losses so batch runner and video renderer can use them
+    if frame_losses:
+        losses_path = Path(args.output).parent / "losses.json"
+        with open(losses_path, "w") as f:
+            json.dump(frame_losses, f, indent=2)
+        print(f"Saved losses to: {losses_path}")
 
     # =========================================================================
     # STEP 4: Render Hand and Object Meshes

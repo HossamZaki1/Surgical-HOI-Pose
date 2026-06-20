@@ -84,8 +84,11 @@ class MonoSilhouetteOptimizer(nn.Module):
         init_rot_6d=None,
         rot_reg_weight=0.0,
         hand_contact_points_3d=None,
+        w_chamfer=1.0,
         w_contact=100.0,
+        w_iou=10.0,
         contact_target_indices=None,
+        simplify=False,
     ):
         super().__init__()
         self.device = device
@@ -94,7 +97,9 @@ class MonoSilhouetteOptimizer(nn.Module):
         self.max_arti_rad = max_arti_deg * torch.pi / 180.0
         self.rot_reg_weight = rot_reg_weight
         self.hand_contact_points_3d = hand_contact_points_3d
+        self.w_chamfer = w_chamfer
         self.w_contact = w_contact
+        self.w_iou = w_iou
         self.contact_target_indices = contact_target_indices if contact_target_indices is not None else [6822, 1948, 10206, 2620, 7714, 3035]
 
         if lr_rot is None: lr_rot = lr
@@ -106,13 +111,15 @@ class MonoSilhouetteOptimizer(nn.Module):
         self.lr_arti = lr_arti
 
         # --- Mesh Setup ---
-        # Build a convex-hull simplified mesh (per articulation part) for fast rendering.
-        # The full mesh lives only in the calling code and is used for output OBJ.
-        _sv, _sf, _sd = _build_opt_mesh(verts, faces, delimiter)
-        if _sf is not None:
-            self.verts_template = _sv.to(device)
-            self.faces = _sf.to(device)
-            self.delimiter = _sd
+        if simplify:
+            _sv, _sf, _sd = _build_opt_mesh(verts, faces, delimiter)
+            if _sf is not None:
+                self.verts_template = _sv.to(device)
+                self.faces = _sf.to(device)
+                self.delimiter = _sd
+            else:
+                self.verts_template = verts.to(device).float()
+                self.faces = faces.to(device).long()
         else:
             self.verts_template = verts.to(device).float()
             self.faces = faces.to(device).long()
@@ -205,7 +212,7 @@ class MonoSilhouetteOptimizer(nn.Module):
         )
 
         # --- Parameters ---
-        
+
         # 1. Rotation: Placeholder
         if init_rot_6d is None:
             rot6d_init = torch.tensor([[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]], device=device)
@@ -291,27 +298,24 @@ class MonoSilhouetteOptimizer(nn.Module):
             verts_world, image_size=self.image_size
         )[0, :, :2]  # (V, 2), x/y in pixels
 
-        # 1. Target Coverage Loss (Chamfer Subset)
-        # Ensure mask edges are covered by *some* mesh vertex.
-        # (Mask Edges -> Nearest Mesh Vertex)
-        if self.mask_edge_points.shape[0] == 0:
-            loss_tgt = verts_screen.new_tensor(0.0)
-        else:
-            dists = torch.cdist(verts_screen, self.mask_edge_points)
-            loss_tgt = dists.min(dim=0).values.mean()
+        # 1. Chamfer Distance Loss (symmetric)
+        # Both directions:
+        #   (a) for each mask edge point, find nearest mesh vertex  -> coverage of mask by mesh
+        #   (b) for each mesh vertex,     find nearest mask edge point -> mesh stays close to mask
+        dists = torch.cdist(verts_screen, self.mask_edge_points)  # (V, M)
+        loss_mask_to_mesh = dists.min(dim=0).values.mean()  # each mask point -> nearest vertex
+        #loss_mesh_to_mask = dists.min(dim=1).values.mean()  # each vertex -> nearest mask point
+        loss_tgt = loss_mask_to_mesh
 
-        # 2. IoU Loss
-        # predicted_silhouette is (H, W), values ~[0, 1]
-        # self.mask is (H, W), values 0 or 1
-        
+        #   IoU still contributes to the loss value
         intersection = (predicted_silhouette * self.mask).sum()
         union = (predicted_silhouette + self.mask - predicted_silhouette * self.mask).sum()
         iou = intersection / (union + 1e-6)
         loss_iou = 1.0 - iou
-        
-        # Weighting: Since loss_tgt is in pixels (e.g. 0-100), and loss_iou is (0-1), 
+
+        # Weighting: Since loss_tgt is in pixels (e.g. 0-100), and loss_iou is (0-1),
         # we scale loss_iou to make it significant.
-        loss = loss_tgt + 10.0 * loss_iou
+        loss = self.w_chamfer * loss_tgt + self.w_iou * loss_iou
 
         loss_contact = 0.0
         if self.hand_contact_points_3d is not None and len(self.hand_contact_points_3d) > 0:
@@ -444,13 +448,12 @@ class MonoSilhouetteOptimizer(nn.Module):
         verts = self.apply_articulation(verts)
         R = self.rot6d_to_matrix(self.rot_6d)[0]
         verts = (R @ verts.T).T + self.trans
-        
+
         if render:
-            # Build mesh for rendering
             meshes = Meshes(verts=[verts], faces=[self.faces])
             rendered = self.renderer(meshes)
             return rendered[..., 3][0], verts
-            
+
         return None, verts
 
     def debug_save_silhouette(self, path="debug_silhouette.png"):
@@ -483,7 +486,7 @@ class MonoSilhouetteOptimizer(nn.Module):
 
             final_loss = loss.item()
 
-            if i % 10 == 0:
+            if i % 10 == 9 or i == 0:
                 loss_contact_val = loss_contact if isinstance(loss_contact, float) else loss_contact.item()
                 print(f"loss at iteration {i}: {loss.item():.4f} (Tgt={loss_tgt.item():.4f}, IoU={loss_iou.item():.4f}, Contact={loss_contact_val:.4f})")
 

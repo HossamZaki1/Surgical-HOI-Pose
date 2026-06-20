@@ -80,16 +80,19 @@ class RefinementSilhouetteOptimizer(nn.Module):
         init_rot=None,
         init_trans=None,
         init_arti=0.0,
-        w_fp=10.0,
+        w_chamfer=1.0,
+        w_iou=20.0,
         hand_contact_points_3d=None,
         w_contact=100.0,
         contact_target_indices=None,
+        simplify=False,
     ):
         super().__init__()
         self.device = device
         self.num_iters = num_iters
         self.delimiter = delimiter
-        self.w_fp = w_fp
+        self.w_chamfer = w_chamfer
+        self.w_iou = w_iou
         self.w_contact = w_contact
         self.hand_contact_points_3d = hand_contact_points_3d
         self.contact_target_indices = contact_target_indices if contact_target_indices is not None else [6822, 1948, 10206, 2620, 7714, 3035]
@@ -100,13 +103,15 @@ class RefinementSilhouetteOptimizer(nn.Module):
         self.arti = init_arti
         self.max_arti_rad = 90.0 * torch.pi / 180.0  # Max articulation angle in radians
         # --- Mesh Setup ---
-        # Build a convex-hull simplified mesh (per articulation part) for fast rendering.
-        # The full mesh lives only in the calling code and is used for output OBJ.
-        _sv, _sf, _sd = _build_opt_mesh(verts, faces, delimiter)
-        if _sf is not None:
-            self.verts_template = _sv.to(device)
-            self.faces = _sf.to(device)
-            self.delimiter = _sd
+        if simplify:
+            _sv, _sf, _sd = _build_opt_mesh(verts, faces, delimiter)
+            if _sf is not None:
+                self.verts_template = _sv.to(device)
+                self.faces = _sf.to(device)
+                self.delimiter = _sd
+            else:
+                self.verts_template = verts.to(device).float()
+                self.faces = faces.to(device).long()
         else:
             self.verts_template = verts.to(device).float()
             self.faces = faces.to(device).long()
@@ -170,9 +175,8 @@ class RefinementSilhouetteOptimizer(nn.Module):
         )
 
         # --- Renderer ---
-        # Use standard sigma for SoftSilhouetteShader (works in NDC internally)
         sigma = 1e-4
-        
+
         raster_settings = RasterizationSettings(
             image_size=(H, W),
             blur_radius=np.log(1. / 1e-4 - 1.) * sigma,
@@ -191,7 +195,7 @@ class RefinementSilhouetteOptimizer(nn.Module):
         )
 
         # --- Parameters ---
-        
+
         self.init_rot = init_rot.to(device)
             
         if isinstance(init_trans, torch.Tensor):
@@ -235,29 +239,27 @@ class RefinementSilhouetteOptimizer(nn.Module):
             verts_world, image_size=self.image_size
         )[0, :, :2]  # (V, 2), x/y in pixels
 
-        # 1. Target Coverage Loss (Chamfer Subset)
-        # Ensure mask edges are covered by *some* mesh vertex.
-        # (Mask Edges -> Nearest Mesh Vertex)
-        if self.mask_edge_points.shape[0] == 0:
-            loss_tgt = verts_screen.new_tensor(0.0)
-        else:
-            dists = torch.cdist(verts_screen, self.mask_edge_points)
-            loss_tgt = dists.min(dim=0).values.mean()
+        # 1. Chamfer Distance Loss (symmetric)
+        # Both directions:
+        #   (a) for each mask edge point, find nearest mesh vertex  -> coverage of mask by mesh
+        #   (b) for each mesh vertex,     find nearest mask edge point -> mesh stays close to mask
+        dists = torch.cdist(verts_screen, self.mask_edge_points)  # (V, M)
+        loss_mask_to_mesh = dists.min(dim=0).values.mean()  # each mask point -> nearest vertex
+        #loss_mesh_to_mask = dists.min(dim=1).values.mean()  # each vertex -> nearest mask point
+        loss_tgt = loss_mask_to_mesh
 
         # 2. IoU Loss
-        # predicted_silhouette is (H, W), values ~[0, 1]
-        # self.mask is (H, W), values 0 or 1
-        
         intersection = (predicted_silhouette * self.mask).sum()
         union = (predicted_silhouette + self.mask - predicted_silhouette * self.mask).sum()
         iou = intersection / (union + 1e-6)
         loss_iou = 1.0 - iou
-        
-        # Weighting: Since loss_tgt is in pixels (e.g. 0-100), and loss_iou is (0-1), 
+
+        # Weighting: Since loss_tgt is in pixels (e.g. 0-100), and loss_iou is (0-1),
         # we scale loss_iou to make it significant.
-        loss = loss_tgt + self.w_fp * loss_iou            
+        loss = self.w_chamfer * loss_tgt + self.w_iou * loss_iou            
 
         loss_contact = 0.0
+        
         if self.hand_contact_points_3d is not None and len(self.hand_contact_points_3d) > 0:
             # verts_world is (1, V, 3)
             # hand_contact_points_3d is (N, 3)
@@ -274,7 +276,19 @@ class RefinementSilhouetteOptimizer(nn.Module):
                 
             loss_contact = dists.min(dim=2).values.mean()
             loss = loss + self.w_contact * loss_contact
-        return loss, loss_tgt, loss_iou, predicted_silhouette, loss_contact
+        """
+        iou_debug = {
+            'sil_min': sil_detached.min().item(),
+            'sil_max': sil_detached.max().item(),
+            'sil_sum': sil_detached.sum().item(),
+            'sil_count': (sil_detached > 0.5).sum().item(),
+            'mask_sum': self.mask.sum().item(),
+            'mask_count': (self.mask > 0.5).sum().item(),
+            'intersection': intersection.item(),
+            'union': union.item(),
+        }
+        """
+        return loss, loss_tgt, loss_iou, predicted_silhouette, loss_contact#, iou_debug
 
     def apply_articulation(self, verts):
         # Constraint handled in optimization loop
@@ -377,30 +391,38 @@ class RefinementSilhouetteOptimizer(nn.Module):
             os.makedirs(debug_out_dir, exist_ok=True)
 
         final_loss = float('inf')
+        final_loss_tgt = 0.0
+        final_loss_iou = 0.0
+        final_loss_contact = 0.0
 
         for i in range(self.num_iters):
             self.optimizer.zero_grad()
             loss, loss_tgt, loss_iou, predicted_silhouette, loss_contact = self.compute_loss()
             loss.backward()
             self.optimizer.step()
-                        
+
             final_loss = loss.item()
+            final_loss_tgt = loss_tgt.item()
+            final_loss_iou = loss_iou.item()
+            final_loss_contact = loss_contact if isinstance(loss_contact, float) else loss_contact.item()
 
             # Save silhouette image every 10 iterations if out_dir is set
             if i % 10 == 0:
                 print(f"Iter {i}: Loss={loss.item():.4f} (Tgt={loss_tgt.item():.4f}, IoU={1.0-loss_iou.item():.4f}, IoU_Loss={loss_iou.item():.4f}, Contact={loss_contact if isinstance(loss_contact, float) else loss_contact.item():.4f}), Translation={self.trans.detach().cpu().numpy()}")
+                #print(f"  IoU debug: sil=[{iou_debug['sil_min']:.4f}, {iou_debug['sil_max']:.4f}] sil_sum={iou_debug['sil_sum']:.2f} sil_count={iou_debug['sil_count']} mask_sum={iou_debug['mask_sum']:.2f} mask_count={iou_debug['mask_count']} inter={iou_debug['intersection']:.2f} union={iou_debug['union']:.2f}")
                 if debug_out_dir:
                     self.save_debug_visualization(i, debug_out_dir, predicted_silhouette)
 
-        return final_loss
+        return final_loss, final_loss_tgt, final_loss_iou, final_loss_contact
 
     def optimize(self, debug_out_dir=None):
         if debug_out_dir is None:
             debug_out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
         os.makedirs(debug_out_dir, exist_ok=True)
-        loss = self._run_optimization_loop(debug_out_dir=debug_out_dir)
-        print(f"Refinement Loss: {loss:.4f} with Translation: {self.trans.detach().cpu().numpy()}")
+        loss, loss_chamfer, loss_iou, loss_contact = self._run_optimization_loop(debug_out_dir=debug_out_dir)
+        print(f"Refinement Loss: {loss:.4f} (Chamfer={loss_chamfer:.4f}, IoU={loss_iou:.4f}, Contact={loss_contact:.4f}) with Translation: {self.trans.detach().cpu().numpy()}")
         with torch.no_grad():
             R_final = self.rot6d_to_matrix(self.rot_6d)
-            rot_axis_angle = matrix_to_axis_angle(R_final)[0:1]        
-        return self.trans.detach(), R_final.detach(), self.rot_6d.detach(), rot_axis_angle.detach(), loss
+            rot_axis_angle = matrix_to_axis_angle(R_final)[0:1]
+        return (self.trans.detach(), R_final.detach(), self.rot_6d.detach(),
+                rot_axis_angle.detach(), loss, loss_chamfer, loss_iou, loss_contact)
